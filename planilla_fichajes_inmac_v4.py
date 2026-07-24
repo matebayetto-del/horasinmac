@@ -3,7 +3,7 @@
 """
 INMAC · Motor universal de fichajes para planillas base TORNU / Hemoterapia / Cubiertas.
 
-Versión v4:
+Versión v6:
 - Detecta planilla base y archivo de fichajes sin depender del nombre.
 - Detecta el mes desde el archivo Original del fichero.
 - Reubica las fórmulas diarias usando las fórmulas originales de la plantilla base:
@@ -14,7 +14,7 @@ Versión v4:
 - Marca AUSENTE en días laborables sin fichada.
 - Actualiza fórmulas de resumen: AUSENCIA, ENFERMEDAD, VIANDA, ART, FERIADO, VACACIONES.
 - No modifica datos manuales salvo celdas de carga diaria y fórmulas de resumen.
-- Resalta en rojo suave personas con muchas faltas y en verde suave posibles errores de fichada.
+- Resalta únicamente la celda del nombre (columna E): escala roja por cantidad de faltas y amarillo por posibles ambigüedades de nombre/legajo.
 """
 
 from __future__ import annotations
@@ -64,10 +64,19 @@ HOJAS_AUXILIARES = [
 ]
 
 # Resaltados visuales de control.
-# UMBRAL_FALTAS_ROJO = cantidad de días AUSENTE desde la cual se marca la persona en rojo suave.
+# Solo se pinta la celda del nombre (columna detectada como APELLIDO Y NOMBRE).
 UMBRAL_FALTAS_ROJO = 3
-FILL_FALTAS_ROJO = PatternFill("solid", fgColor="F4CCCC")
-FILL_FICHADA_VERDE = PatternFill("solid", fgColor="D9EAD3")
+
+# Escala: a mayor cantidad de AUSENTE, rojo más intenso.
+ESCALA_ROJO_FALTAS = [
+    (11, "E06666", "ROJO FUERTE"),
+    (8, "EA9999", "ROJO MEDIO"),
+    (5, "F4CCCC", "ROJO SUAVE"),
+    (3, "FCE8E6", "ROJO MUY SUAVE"),
+]
+
+# Posible error de vínculo nombre/legajo.
+FILL_MATCH_AMARILLO = PatternFill("solid", fgColor="FFF2CC")
 
 
 # ---------------------------------------------------------------------------
@@ -733,38 +742,103 @@ def agregar_hoja_control(wb, nombre, rows: list[dict]):
 
 
 
-def _aplicar_fill_rango(ws, fila: int, col_ini: int, col_fin: int, fill: PatternFill):
-    for c in range(col_ini, col_fin + 1):
-        ws.cell(fila, c).fill = copy.copy(fill)
+def _fill_rojo_por_cantidad(cantidad: int):
+    for minimo, color, etiqueta in ESCALA_ROJO_FALTAS:
+        if cantidad >= minimo:
+            return PatternFill("solid", fgColor=color), etiqueta
+    return None, None
 
 
-def aplicar_resaltados_alertas(ws, personas, bloques, anio, mes, feriados, max_fecha, marcas, cols):
-    """Aplica resaltados sin tocar fórmulas ni valores.
+def _normalizar_legajo_control(valor):
+    if valor is None:
+        return ""
+    digitos = re.sub(r"\D", "", str(valor))
+    return digitos.lstrip("0") or ("0" if digitos else "")
 
-    Rojo suave:
-        Personas con muchas faltas automáticas (AUSENTE) según UMBRAL_FALTAS_ROJO.
-    Verde suave:
-        Personas con posibles errores de fichada: una sola marca en el día o número impar de marcas.
 
-    El color se aplica sobre las columnas de identificación para ubicar rápido a la persona.
-    Además, las celdas diarias afectadas se colorean para poder revisar el día exacto.
+def detectar_vinculos_a_revisar(personas, cargados):
+    """Devuelve {fila: [motivos]} para coincidencias potencialmente ambiguas.
+
+    Se considera revisable cuando:
+    - el método no fue legajo+nombre;
+    - el puntaje fue menor a 1;
+    - el legajo del fichador no coincide con el de la planilla;
+    - el mismo legajo aparece en más de una persona de la planilla.
+
+    Esto no cambia el vínculo ni las horas; solo genera una alerta visual amarilla.
+    """
+    cantidad_por_legajo = defaultdict(int)
+    for p in personas:
+        leg = _normalizar_legajo_control(p.get("legajo"))
+        if leg:
+            cantidad_por_legajo[leg] += 1
+
+    revisar = defaultdict(list)
+
+    for item in cargados:
+        fila = item.get("FILA")
+        if not fila:
+            continue
+
+        metodo = str(item.get("METODO") or "").strip().lower()
+        try:
+            puntaje = float(item.get("PUNTAJE"))
+        except Exception:
+            puntaje = 0.0
+
+        leg_fichador = _normalizar_legajo_control(item.get("LEG_FICHADOR"))
+        leg_planilla = _normalizar_legajo_control(item.get("LEG_PLANILLA"))
+
+        if metodo != "legajo+nombre":
+            revisar[fila].append(f"Método de vínculo: {item.get('METODO')}")
+        if puntaje < 0.999:
+            revisar[fila].append(f"Coincidencia de nombre parcial ({puntaje:.3f})")
+        if leg_fichador and leg_planilla and leg_fichador != leg_planilla:
+            revisar[fila].append(
+                f"Legajo fichador {leg_fichador} distinto de planilla {leg_planilla}"
+            )
+        if leg_planilla and cantidad_por_legajo.get(leg_planilla, 0) > 1:
+            revisar[fila].append(
+                f"Legajo {leg_planilla} repetido en la planilla; se diferenció por nombre"
+            )
+
+    return revisar
+
+
+def aplicar_resaltados_alertas(
+    ws,
+    personas,
+    bloques,
+    anio,
+    mes,
+    feriados,
+    max_fecha,
+    marcas,
+    cols,
+    cargados,
+):
+    """Aplica resaltados SOLO en la celda del nombre.
+
+    Rojo con intensidad variable:
+        Según cantidad de días cuyo estado diario sea exactamente AUSENTE.
+
+    Amarillo:
+        Cuando el emparejamiento entre fichador y planilla puede requerir revisión
+        por nombre parcial, método sin legajo+nombre, legajo distinto o legajo
+        repetido en la planilla.
+
+    Prioridad visual:
+        El amarillo tiene prioridad sobre el rojo porque primero debe verificarse
+        que las horas pertenezcan a la persona correcta. La cantidad de faltas
+        continúa informada en la hoja ALERTAS.
     """
     alertas = []
     dias_mes = calendar.monthrange(anio, mes)[1]
-    col_fin_identidad = max(
-        x for x in [
-            cols.get("col_centro"),
-            cols.get("col_categoria"),
-            cols.get("col_legajo"),
-            cols.get("col_nombre"),
-            cols.get("col_ingreso"),
-        ] if x
-    )
+    revisar_por_fila = detectar_vinculos_a_revisar(personas, cargados)
 
     for p in personas:
         fila = p["fila"]
         faltas_dias = []
-        fichadas_a_revisar = []
 
         for dia in range(1, min(dias_mes, len(bloques)) + 1):
             fecha = date(anio, mes, dia)
@@ -775,44 +849,35 @@ def aplicar_resaltados_alertas(ws, personas, bloques, anio, mes, feriados, max_f
             if estado == "AUSENTE":
                 faltas_dias.append(fecha)
 
-            lista = sorted(marcas.get((fila, fecha), []))
-            # Posible error: una sola fichada o cantidad impar de marcas.
-            if lista and (len(lista) == 1 or len(lista) % 2 == 1):
-                fichadas_a_revisar.append((fecha, len(lista)))
+        fill_rojo, nivel_rojo = _fill_rojo_por_cantidad(len(faltas_dias))
+        razones_revision = revisar_por_fila.get(fila, [])
 
-        if len(faltas_dias) >= UMBRAL_FALTAS_ROJO:
-            _aplicar_fill_rango(ws, fila, 1, col_fin_identidad, FILL_FALTAS_ROJO)
-            for fecha in faltas_dias:
-                bloque = bloques[fecha.day - 1]
-                ws.cell(fila, bloque["ausente"]).fill = copy.copy(FILL_FALTAS_ROJO)
+        # Primero rojo según faltas.
+        if fill_rojo is not None:
+            ws.cell(fila, cols["col_nombre"]).fill = copy.copy(fill_rojo)
             alertas.append({
                 "TIPO": "MUCHAS_FALTAS",
-                "COLOR": "ROJO SUAVE",
+                "COLOR": nivel_rojo,
                 "FILA": fila,
                 "LEG": p.get("legajo"),
                 "PERSONA": p.get("nombre"),
                 "CANTIDAD": len(faltas_dias),
                 "DETALLE": ", ".join(f.strftime("%d/%m/%Y") for f in faltas_dias),
-                "CRITERIO": f"{UMBRAL_FALTAS_ROJO} o más días con AUSENTE",
+                "CRITERIO": f"{len(faltas_dias)} días con AUSENTE",
             })
 
-        if fichadas_a_revisar:
-            # Si la persona no quedó roja por faltas, marcar identificación en verde.
-            if len(faltas_dias) < UMBRAL_FALTAS_ROJO:
-                _aplicar_fill_rango(ws, fila, 1, col_fin_identidad, FILL_FICHADA_VERDE)
-            for fecha, _cant in fichadas_a_revisar:
-                bloque = bloques[fecha.day - 1]
-                ws.cell(fila, bloque["entrada"]).fill = copy.copy(FILL_FICHADA_VERDE)
-                ws.cell(fila, bloque["salida"]).fill = copy.copy(FILL_FICHADA_VERDE)
+        # Amarillo tiene prioridad cuando hay posible error de identificación.
+        if razones_revision:
+            ws.cell(fila, cols["col_nombre"]).fill = copy.copy(FILL_MATCH_AMARILLO)
             alertas.append({
-                "TIPO": "REVISAR_FICHADA",
-                "COLOR": "VERDE SUAVE",
+                "TIPO": "REVISAR_NOMBRE_LEGAJO",
+                "COLOR": "AMARILLO",
                 "FILA": fila,
                 "LEG": p.get("legajo"),
                 "PERSONA": p.get("nombre"),
-                "CANTIDAD": len(fichadas_a_revisar),
-                "DETALLE": ", ".join(f"{f.strftime('%d/%m/%Y')} ({cant} marca/s)" for f, cant in fichadas_a_revisar),
-                "CRITERIO": "Día con una sola fichada o cantidad impar de marcas",
+                "CANTIDAD": len(razones_revision),
+                "DETALLE": " | ".join(razones_revision),
+                "CRITERIO": "Posible ambigüedad durante el vínculo nombre/legajo",
             })
 
     return alertas
@@ -959,7 +1024,7 @@ def procesar_archivos(archivo_planilla, archivo_fichajes, descargar_en_colab=Fal
     actualizar_resumenes(ws, personas, bloques, anio, mes, feriados)
 
     # Resaltados visuales de control: rojo suave por muchas faltas y verde suave por fichadas dudosas.
-    alertas = aplicar_resaltados_alertas(ws, personas, bloques, anio, mes, feriados, max_fecha, marcas, cols)
+    alertas = aplicar_resaltados_alertas(ws, personas, bloques, anio, mes, feriados, max_fecha, marcas, cols, cargados)
 
     agregar_hoja_control(wb, "VINCULOS_CARGADOS", cargados)
     agregar_hoja_control(wb, "IGNORADOS_FICHADOR", ignorados)
@@ -975,7 +1040,7 @@ def procesar_archivos(archivo_planilla, archivo_fichajes, descargar_en_colab=Fal
         "IDENTIDADES_IGNORADAS": len(ignorados),
         "ALERTAS_TOTAL": len(alertas),
         "ALERTAS_MUCHAS_FALTAS": sum(1 for a in alertas if a.get("TIPO") == "MUCHAS_FALTAS"),
-        "ALERTAS_REVISAR_FICHADA": sum(1 for a in alertas if a.get("TIPO") == "REVISAR_FICHADA"),
+        "ALERTAS_REVISAR_NOMBRE_LEGAJO": sum(1 for a in alertas if a.get("TIPO") == "REVISAR_NOMBRE_LEGAJO"),
         "UMBRAL_FALTAS_ROJO": UMBRAL_FALTAS_ROJO,
         "FERIADOS_DETECTADOS": "; ".join(f"{d.strftime('%d/%m/%Y')} {feriados[d]}" for d in sorted(feriados)),
     }])
